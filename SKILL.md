@@ -1,7 +1,7 @@
 ---
 name: github-scout
 description: Finds and compares open-source GitHub repositories for a project idea, starting point, template or example codebase. Use when the user wants to discover repositories, for example "find me an open-source Discord bot in Python", "is there a repo that does X", "GitHub'da şöyle bir proje bul", "örnek proje öner", "buna benzer açık kaynak proje var mı". Do not use for a repository the user has already named, for finding agent skills, or for choosing a package to install.
-license: Proprietary. All rights reserved.
+license: MIT
 compatibility: Requires Python 3.8+ (3.11+ to read pyproject.toml) and internet access. Uses GITHUB_TOKEN or the GitHub CLI login when available.
 ---
 

@@ -14,8 +14,6 @@ the best repositories in a short table.
 npx skills add Maraz95/github-scout
 ```
 
-The repository is private, so this needs a GitHub login with access to it.
-
 Then ask Claude something like *"Find me an open-source Discord music bot in Python."*
 
 ## Authentication
@@ -66,4 +64,4 @@ Warnings and errors go to stderr. The exit code is `1` if the search fails.
 
 ## License
 
-Proprietary. All rights reserved.
+[MIT](LICENSE)
