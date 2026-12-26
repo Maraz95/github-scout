@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from datetime import date
 from email.message import Message
 from pathlib import Path
 from unittest import mock
@@ -77,7 +78,7 @@ class SummaryTests(unittest.TestCase):
     def test_falls_back_to_rst_readme(self):
         files = {"README.rst": "An RST readme"}
         with mock.patch.object(scout, "fetch_raw", lambda _, name: files.get(name)):
-            self.assertEqual(scout.get_summary("owner/a"), "An RST readme")
+            self.assertEqual(scout.fetch_readme("owner/a"), "An RST readme")
 
 
 class DependencyTests(unittest.TestCase):
@@ -238,22 +239,84 @@ class SearchTests(Quiet):
         self.assertFalse(urlopen.call_args.args[0].has_header("Authorization"))
 
 
-class ActivityTests(Quiet):
+class CautionTests(unittest.TestCase):
+    TODAY = date(2026, 12, 26)
+
+    def cautions(self, owner_created=None, readme="", **extra):
+        item = repo("a", forks_count=30, created_at="2020-01-01T00:00:00Z")
+        item.update(extra)
+        return scout.find_cautions(item, owner_created, readme, self.TODAY)
+
+    def test_ordinary_repository_has_none(self):
+        readme = "Install with pip.\nSet password: secret in config.\nDownload the zip file."
+        self.assertEqual(self.cautions("2015-01-01", readme), [])
+
+    def test_missing_data_is_not_suspicious(self):
+        self.assertEqual(self.cautions(created_at=None, forks_count=None), [])
+
+    def test_new_owner_account(self):
+        self.assertEqual(self.cautions("2026-12-16"), ["owner account is only 10 days old"])
+        self.assertEqual(self.cautions("2026-09-27"), [])
+
+    def test_star_burst(self):
+        new = "2026-12-20T00:00:00Z"
+        self.assertEqual(
+            self.cautions(created_at=new, stargazers_count=900),
+            ["900 stars within 6 days of creation"],
+        )
+        self.assertEqual(self.cautions(created_at=new, stargazers_count=150), [])
+
+    def test_few_forks(self):
+        self.assertEqual(
+            self.cautions(stargazers_count=1500, forks_count=1),
+            ["unusually few forks: 1 for 1500 stars"],
+        )
+        # A popular editor extension: low ratio, but plenty of forks.
+        self.assertEqual(self.cautions(stargazers_count=14095, forks_count=115), [])
+        self.assertEqual(self.cautions(stargazers_count=60, forks_count=0), [])
+
+    def test_archive_password(self):
+        for line in ("Download the zip (password: **1234**)", "**Archive password: `x`**"):
+            with self.subTest(line=line):
+                self.assertEqual(len(self.cautions(readme=line)), 1)
+        self.assertEqual(self.cautions(readme="Zip files with or without password"), [])
+
+    def test_antivirus_excuse(self):
+        for text in (
+            "Turn off antivirus - false positive",
+            "It may cause false alarms. It is recommended to turn off the anti-virus software.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(len(self.cautions(readme=text)), 1)
+        for text in (
+            "* **Disable Windows Defender:** removes the antivirus",
+            "Do not disable your antivirus. Report any false positive to us.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.cautions(readme=text), [])
+
+
+class DetailTests(Quiet):
     def test_dates_are_read_and_gaps_tolerated(self):
         node = {
             "defaultBranchRef": {"target": {"committedDate": "2023-01-03T10:00:00Z"}},
             "latestRelease": None,
+            "owner": {"createdAt": "2011-05-01T00:00:00Z"},
         }
         reply = {"data": {"r0": node, "r1": None}, "errors": [{"message": "x"}]}
         with mock.patch.object(scout, "call_api", return_value=reply):
-            activity = scout.get_activity(["owner/a", "owner/b"], "token")
-        self.assertEqual(activity, {"owner/a": ("2023-01-03", None), "owner/b": (None, None)})
+            details = scout.get_details(["owner/a", "owner/b"], "token")
+        self.assertEqual(
+            details["owner/a"],
+            {"last_commit": "2023-01-03", "last_release": None, "owner_created": "2011-05-01"},
+        )
+        self.assertEqual(set(details["owner/b"].values()), {None})
 
     def test_failure_and_anonymous_use_leave_dates_empty(self):
         with mock.patch.object(scout, "call_api", side_effect=http_error(502)) as call:
-            self.assertEqual(scout.get_activity(["owner/a"], None), {})
+            self.assertEqual(scout.get_details(["owner/a"], None), {})
             call.assert_not_called()
-            self.assertEqual(scout.get_activity(["owner/a"], "token"), {})
+            self.assertEqual(scout.get_details(["owner/a"], "token"), {})
 
 
 class CommandLineTests(Quiet):
@@ -280,7 +343,7 @@ class CommandLineTests(Quiet):
         self.assertEqual(len(row["topics"]), scout.MAX_TOPICS)
         self.assertEqual(
             list(row),
-            "name url description stars language topics last_commit last_release "
+            "name url cautions description stars language topics last_commit last_release "
             "last_push license deps summary".split(),
         )
 

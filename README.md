@@ -5,6 +5,7 @@ compares the best repositories in a short table.
 
 - **Fast.** A search takes a few seconds.
 - **Honest about activity.** Shows when the code last changed, not when a bot last pushed.
+- **Careful.** Points out warning signs such as brand-new accounts or star counts without forks.
 - **No dependencies.** Python standard library only.
 - **Easy on context.** Each repository is reduced to a few fields and a 600-character summary.
 
@@ -36,7 +37,7 @@ The first sign-in that GitHub accepts is used:
 
 1. The `GITHUB_TOKEN` environment variable
 2. The GitHub CLI login (`gh auth token`)
-3. No token: at most 5 results, without commit and release dates
+3. No token: at most 5 results, without commit, release and account dates
 
 The token is only ever sent to `api.github.com`.
 
@@ -60,6 +61,7 @@ The output is a JSON array with one repository per line, shown here spread out:
   {
     "name": "shahriyardx/dismusic",
     "url": "https://github.com/shahriyardx/dismusic",
+    "cautions": [],
     "description": "Music cog for discord bots. Supports YouTube, YoutubeMusic, SoundCloud and Spotify.",
     "stars": 62,
     "language": "Python",
@@ -75,6 +77,20 @@ The output is a JSON array with one repository per line, shown here spread out:
 ```
 
 Warnings and errors go to stderr. The exit code is `1` if the search fails.
+
+## Cautions
+
+Fake repositories can buy stars and automate commits, so `cautions` lists signs worth a closer look:
+
+- The owner account is less than 90 days old (needs a sign-in)
+- 200 or more stars within 30 days of creation
+- 100 or more stars but almost no forks
+- The README gives a password for a downloadable archive
+- The README asks to turn off antivirus and calls the detection a false alarm
+
+About 2% of the 3,600 repositories used for tuning had at least one. **This is not a malware scan.**
+Honest new projects can be flagged, and a careful attacker can avoid every sign. The README checks
+understand English only. Review the code before you run it.
 
 ## Limits
 

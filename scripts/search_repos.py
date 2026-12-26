@@ -2,8 +2,8 @@
 """Search GitHub repositories and print a compact JSON digest.
 
 Standard library only. Each run makes one GitHub search request per query (three
-at most) and, when signed in, one GraphQL request for commit and release dates.
-READMEs and dependency files come from raw.githubusercontent.com.
+at most) and, when signed in, one GraphQL request for commit, release and
+account dates. READMEs and dependency files come from raw.githubusercontent.com.
 """
 
 import argparse
@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
 
 try:
     import tomllib  # Python 3.11+
@@ -180,14 +181,15 @@ def merge_results(results, sort):
     return sorted(items.values(), key=keys[sort], reverse=True)
 
 
-ACTIVITY_FIELDS = (
+DETAIL_FIELDS = (
     "defaultBranchRef { target { ... on Commit { committedDate } } } "
-    "latestRelease { publishedAt }"
+    "latestRelease { publishedAt } "
+    "owner { ... on User { createdAt } ... on Organization { createdAt } }"
 )
 
 
-def get_activity(repos, token):
-    """Return {repo: (last commit date, last release date)}.
+def get_details(repos, token):
+    """Return {repo: dates} for what the search results do not contain.
 
     Search results only carry pushed_at, which also moves when a bot pushes to a
     side branch, so it can make an abandoned project look active.
@@ -197,22 +199,23 @@ def get_activity(repos, token):
     parts = []
     for index, repo in enumerate(repos):
         owner, name = map(json.dumps, repo.split("/"))
-        parts.append(
-            f"r{index}: repository(owner: {owner}, name: {name}) {{ {ACTIVITY_FIELDS} }}"
-        )
+        parts.append(f"r{index}: repository(owner: {owner}, name: {name}) {{ {DETAIL_FIELDS} }}")
     try:
         reply = call_api(GRAPHQL_URL, token, {"query": "{ " + " ".join(parts) + " }"})
     except (*NETWORK_ERRORS, ValueError) as error:
-        warn(f"commit dates unavailable: {error}")
+        warn(f"commit and account dates unavailable: {error}")
         return {}
     data = as_dict(as_dict(reply).get("data"))
-    activity = {}
+    details = {}
     for index, repo in enumerate(repos):
         node = as_dict(data.get(f"r{index}"))
         commit = as_dict(as_dict(node.get("defaultBranchRef")).get("target"))
-        release = as_dict(node.get("latestRelease"))
-        activity[repo] = (as_day(commit.get("committedDate")), as_day(release.get("publishedAt")))
-    return activity
+        details[repo] = {
+            "last_commit": as_day(commit.get("committedDate")),
+            "last_release": as_day(as_dict(node.get("latestRelease")).get("publishedAt")),
+            "owner_created": as_day(as_dict(node.get("owner")).get("createdAt")),
+        }
+    return details
 
 
 def as_day(timestamp):
@@ -318,12 +321,66 @@ def truncate(text):
     return cut.rstrip() + "…"
 
 
-def get_summary(repo):
+def fetch_readme(repo):
     for filename in README_NAMES:
         text = fetch_raw(repo, filename)
         if text:
-            return summarize(text)
+            return text
     return ""
+
+
+# --- Cautions --------------------------------------------------------------
+
+# Tuned on about 3,600 repositories from varied searches, of which these flag
+# roughly 2%. They are reasons to look closer, never proof of malware.
+NEW_ACCOUNT_DAYS = 90
+BURST_DAYS = 30
+BURST_STARS = 200
+FEW_FORKS_MIN_STARS = 100
+FEW_FORKS_RATIO = 0.01
+FEW_FORKS_MAX = 10  # popular editor extensions have low ratios but more forks than this
+
+PASSWORD = re.compile(r"\bpass(?:word)?\b[*_`\s]*(?:[:=]|is\b)[*_`\s]*\S", re.I)
+ARCHIVE = re.compile(r"\b(?:archive|zip|rar|7z|unzip|extract)\b", re.I)
+ANTIVIRUS_OFF = re.compile(
+    r"(?<!not )(?<!n't )(?<!need to )\b(?:disable|turn(?:ing)? off|deactivate|switch off|pause)\s"
+    r"[^\n.]{0,40}(?:anti-?virus|defender|real-?time protection|smartscreen)",
+    re.I,
+)
+FALSE_ALARM = re.compile(r"false[ -](?:positive|alarm|detection|flag)", re.I)
+
+
+def excuses_antivirus(readme):
+    """Tell "turn it off, it is a false alarm" from tools that offer it as a feature."""
+    return any(
+        FALSE_ALARM.search(readme, max(0, match.start() - 200), match.end() + 200)
+        for match in ANTIVIRUS_OFF.finditer(readme)
+    )
+
+
+def find_cautions(item, owner_created, readme, today=None):
+    today = today or datetime.now(timezone.utc).date()
+    stars, forks = item["stargazers_count"], item.get("forks_count")
+    account_age = days_since(owner_created, today)
+    repo_age = days_since(as_day(item.get("created_at")), today)
+
+    cautions = []
+    if account_age is not None and account_age < NEW_ACCOUNT_DAYS:
+        cautions.append(f"owner account is only {account_age} days old")
+    if repo_age is not None and repo_age < BURST_DAYS and stars >= BURST_STARS:
+        cautions.append(f"{stars} stars within {repo_age} days of creation")
+    few_forks = forks is not None and forks <= min(stars * FEW_FORKS_RATIO, FEW_FORKS_MAX)
+    if few_forks and stars >= FEW_FORKS_MIN_STARS:
+        cautions.append(f"unusually few forks: {forks} for {stars} stars")
+    if any(PASSWORD.search(line) and ARCHIVE.search(line) for line in readme.splitlines()):
+        cautions.append("README gives a password for a downloadable archive")
+    if excuses_antivirus(readme):
+        cautions.append("README asks to turn off antivirus and calls it a false alarm")
+    return cautions
+
+
+def days_since(day, today):
+    return (today - date.fromisoformat(day)).days if day else None
 
 
 # --- Dependencies ----------------------------------------------------------
@@ -418,11 +475,11 @@ def merge_deps(groups):
 
 def build_digest(items, token):
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        activity_job = pool.submit(get_activity, [item["full_name"] for item in items], token)
+        details_job = pool.submit(get_details, [item["full_name"] for item in items], token)
         jobs = [
             (
                 item,
-                pool.submit(get_summary, item["full_name"]),
+                pool.submit(fetch_readme, item["full_name"]),
                 [
                     pool.submit(get_deps, item["full_name"], filename)
                     for filename in manifests_for(item.get("language"))
@@ -430,33 +487,33 @@ def build_digest(items, token):
             )
             for item in items
         ]
-        activity = activity_job.result()
+        details = details_job.result()
         return [
             describe(
                 item,
-                activity.get(item["full_name"], (None, None)),
+                details.get(item["full_name"], {}),
+                readme.result(),
                 merge_deps(job.result() for job in deps),
-                summary.result(),
             )
-            for item, summary, deps in jobs
+            for item, readme, deps in jobs
         ]
 
 
-def describe(item, activity, deps, summary):
-    last_commit, last_release = activity
+def describe(item, details, readme, deps):
     return {
         "name": item["full_name"],
         "url": item["html_url"],
+        "cautions": find_cautions(item, details.get("owner_created"), readme),
         "description": " ".join((item.get("description") or "").split()),
         "stars": item["stargazers_count"],
         "language": item.get("language"),
         "topics": (item.get("topics") or [])[:MAX_TOPICS],
-        "last_commit": last_commit,
-        "last_release": last_release,
+        "last_commit": details.get("last_commit"),
+        "last_release": details.get("last_release"),
         "last_push": as_day(item.get("pushed_at")),
         "license": (item.get("license") or {}).get("spdx_id"),
         "deps": deps,
-        "summary": summary,
+        "summary": summarize(readme),
     }
 
 

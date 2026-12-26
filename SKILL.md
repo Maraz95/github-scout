@@ -52,6 +52,8 @@ python "${CLAUDE_SKILL_DIR}/scripts/search_repos.py" "discord music bot language
 The script merges the results, removes duplicates, archived repositories and `awesome-*` link
 lists, and prints a JSON array. The less obvious fields are:
 
+- `cautions`: warning signs seen in fake or malicious repositories, such as a brand-new owner
+  account or a password-protected download. Usually empty. They are hints, not proof.
 - `last_commit`: last commit on the main branch, the real sign of activity. It is `null` without a
   GitHub sign-in.
 - `last_push`: last push to any branch. Bots can make it look recent on an abandoned project.
@@ -71,6 +73,9 @@ Pick by fit to the user's goal first, then by `last_commit`, then by stars. Star
 never treat them as proof of quality. Leave out results that do not fit, even if that means fewer
 than 5 rows, and say so.
 
+Prefer repositories without `cautions`, and never make one with cautions your top pick while a
+comparable one without them exists.
+
 Use this table, with headings in the user's language:
 
 | Repo | Yıldız | Son Güncelleme | Lisans | Temel Bağımlılıklar | Neden İşe Yarar? |
@@ -85,6 +90,14 @@ Use this table, with headings in the user's language:
 - **Temel Bağımlılıklar**: the 3-5 most telling packages. An empty `deps` means none were found in
   the root files, not that the project has none, so write the `language` instead.
 - **Neden İşe Yarar?**: one sentence tied to what this user wants, based only on the returned data.
+
+If a listed repository has `cautions`, add ⚠️ to its name and a "Dikkat" line below the table that
+states each one in plain words. If you left out a well-fitting repository because of them, say that
+too. Several cautions together, or a password-protected download, deserve a clear warning not to
+run anything from it before checking. An account age alone is weak: many honest projects are new.
+
+Never call a repository safe, clean or verified, and never call one malicious. The script does not
+inspect code; no cautions only means none of these few signs were found.
 
 After the table, name your top pick in one sentence.
 
