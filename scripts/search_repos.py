@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Search GitHub repositories and print a compact JSON digest.
 
-Standard library only. Each run makes exactly one GitHub REST API request;
+Standard library only. Each run makes one GitHub search request per query (three
+at most) and, when signed in, one GraphQL request for commit and release dates.
 READMEs and dependency files come from raw.githubusercontent.com.
 """
 
@@ -24,20 +25,23 @@ try:
 except ImportError:
     tomllib = None
 
-API_URL = "https://api.github.com/search/repositories"
+SEARCH_URL = "https://api.github.com/search/repositories"
+GRAPHQL_URL = "https://api.github.com/graphql"
 RAW_URL = "https://raw.githubusercontent.com"
 USER_AGENT = "github-scout"
 
+MAX_QUERIES = 3
 ANON_LIMIT = 5
 MAX_LIMIT = 30
 POOL_FACTOR = 3  # ask for extra candidates so filtering does not shrink the result
+RANK_OFFSET = 10  # how strongly a top rank outweighs appearing in several searches
 WORKERS = 12
 TIMEOUT = 10
 MAX_FILE_BYTES = 512 * 1024
 README_SCAN_CHARS = 60_000
 SUMMARY_CHARS = 600
-MIN_SUMMARY_CHARS = 40
 MAX_DEPS = 12
+MAX_TOPICS = 8
 
 README_NAMES = ("README.md", "README.rst", "readme.md")
 NETWORK_ERRORS = (OSError, http.client.HTTPException)  # URLError is an OSError
@@ -47,20 +51,65 @@ class SearchError(Exception):
     """A failure worth showing to the user as a single line."""
 
 
+class TokenRejected(SearchError):
+    """GitHub did not accept the token; another sign-in may still work."""
+
+
 # --- GitHub access ---------------------------------------------------------
 
 
-def get_token():
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token:
-        return token
+def find_gh():
+    """Locate the GitHub CLI through PATH only.
+
+    Windows also searches the current directory, where an untrusted project
+    could have planted its own gh.exe.
+    """
+    name = "gh.exe" if os.name == "nt" else "gh"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        path = os.path.join(folder.strip('"'), name)
+        if os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def get_gh_token():
+    gh = find_gh()
+    if not gh:
+        return None
+    # gh echoes GITHUB_TOKEN back when it is set, which would hide the stored login.
+    env = {key: value for key, value in os.environ.items() if key != "GITHUB_TOKEN"}
     try:
         result = subprocess.run(
-            ["gh", "auth", "token"], capture_output=True, text=True, timeout=TIMEOUT
+            [gh, "auth", "token"], capture_output=True, text=True, timeout=TIMEOUT, env=env
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def credentials():
+    """Yield tokens in order of preference, then None for anonymous access."""
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        yield token
+    token = get_gh_token()
+    if token:
+        yield token
+    yield None
+
+
+def call_api(url, token, body=None):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": USER_AGENT,
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)
 
 
 def search(query, sort, per_page, token):
@@ -69,27 +118,105 @@ def search(query, sort, per_page, token):
     params = {"q": query, "per_page": per_page}
     if sort != "best-match":
         params["sort"] = sort
-
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": USER_AGENT,
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    request = urllib.request.Request(
-        f"{API_URL}?{urllib.parse.urlencode(params)}", headers=headers
-    )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return json.load(response).get("items", [])
+        return call_api(f"{SEARCH_URL}?{urllib.parse.urlencode(params)}", token)["items"]
     except urllib.error.HTTPError as error:
+        if error.code == 401 and token:
+            raise TokenRejected(describe_http_error(error)) from None
         raise SearchError(describe_http_error(error)) from None
     except NETWORK_ERRORS as error:
         raise SearchError(f"could not reach GitHub: {error}") from None
-    except ValueError:
+    except (ValueError, KeyError, TypeError):
         raise SearchError("GitHub returned an unreadable response") from None
+
+
+def search_all(queries, sort, per_page, token):
+    """Run every query; one failing query does not discard the others."""
+    with ThreadPoolExecutor(max_workers=MAX_QUERIES) as pool:
+        jobs = [pool.submit(search, query, sort, per_page, token) for query in queries]
+    results, errors = [], []
+    for query, job in zip(queries, jobs):
+        try:
+            results.append(job.result())
+        except TokenRejected:
+            raise
+        except SearchError as error:
+            errors.append((query, error))
+    if not results:
+        raise errors[0][1]
+    for query, error in errors:
+        warn(f"skipped query {query!r}: {error}")
+    return results
+
+
+def find_candidates(queries, sort, limit):
+    """Search with the first accepted sign-in; return the token and the best items."""
+    for token in credentials():
+        if token is None and limit > ANON_LIMIT:
+            limit = ANON_LIMIT
+            warn(f"no working GitHub token, returning at most {ANON_LIMIT} results")
+        try:
+            results = search_all(queries, sort, limit * POOL_FACTOR, token)
+        except TokenRejected:
+            warn("GitHub rejected a token (401), trying the next sign-in")
+            continue
+        items = merge_results(results, sort)
+        return token, [item for item in items if is_healthy(item)][:limit]
+
+
+def merge_results(results, sort):
+    """Merge ranked lists, favouring high ranks and repositories found repeatedly."""
+    items, scores = {}, {}
+    for ranked in results:
+        for rank, item in enumerate(ranked):
+            name = item["full_name"]
+            items.setdefault(name, item)
+            scores[name] = scores.get(name, 0) + 1 / (RANK_OFFSET + rank)
+    keys = {
+        "stars": lambda item: item["stargazers_count"],
+        "updated": lambda item: item.get("pushed_at") or "",
+        "best-match": lambda item: scores[item["full_name"]],
+    }
+    return sorted(items.values(), key=keys[sort], reverse=True)
+
+
+ACTIVITY_FIELDS = (
+    "defaultBranchRef { target { ... on Commit { committedDate } } } "
+    "latestRelease { publishedAt }"
+)
+
+
+def get_activity(repos, token):
+    """Return {repo: (last commit date, last release date)}.
+
+    Search results only carry pushed_at, which also moves when a bot pushes to a
+    side branch, so it can make an abandoned project look active.
+    """
+    if not token or not repos:
+        return {}
+    parts = []
+    for index, repo in enumerate(repos):
+        owner, name = map(json.dumps, repo.split("/"))
+        parts.append(
+            f"r{index}: repository(owner: {owner}, name: {name}) {{ {ACTIVITY_FIELDS} }}"
+        )
+    try:
+        reply = call_api(GRAPHQL_URL, token, {"query": "{ " + " ".join(parts) + " }"})
+    except (*NETWORK_ERRORS, ValueError) as error:
+        warn(f"commit dates unavailable: {error}")
+        return {}
+    data = as_dict(as_dict(reply).get("data"))
+    activity = {}
+    for index, repo in enumerate(repos):
+        node = as_dict(data.get(f"r{index}"))
+        commit = as_dict(as_dict(node.get("defaultBranchRef")).get("target"))
+        release = as_dict(node.get("latestRelease"))
+        activity[repo] = (as_day(commit.get("committedDate")), as_day(release.get("publishedAt")))
+    return activity
+
+
+def as_day(timestamp):
+    return timestamp[:10] if timestamp else None
 
 
 def describe_http_error(error):
@@ -191,15 +318,12 @@ def truncate(text):
     return cut.rstrip() + "…"
 
 
-def get_summary(repo, description):
+def get_summary(repo):
     for filename in README_NAMES:
         text = fetch_raw(repo, filename)
         if text:
-            summary = summarize(text)
-            if len(summary) >= MIN_SUMMARY_CHARS:
-                return summary
-            break
-    return truncate(" ".join((description or "").split()))
+            return summarize(text)
+    return ""
 
 
 # --- Dependencies ----------------------------------------------------------
@@ -237,11 +361,39 @@ def parse_requirements(text):
     return requirement_names(text.splitlines())
 
 
+def parse_cargo(text):
+    if tomllib is None:
+        return []
+    data = tomllib.loads(text)
+    workspace = as_dict(data.get("workspace"))
+    return [*as_dict(data.get("dependencies")), *as_dict(workspace.get("dependencies"))]
+
+
+GO_REQUIREMENT = re.compile(r"\s*(?:require\s+)?([\w-]+\.[\w.-]+/\S+)\s+v\d")
+
+
+def parse_go_mod(text):
+    names = []
+    for line in text.splitlines():
+        match = GO_REQUIREMENT.match(line)
+        if match and "// indirect" not in line and "=>" not in line:
+            names.append(re.sub(r"^github\.com/", "", match.group(1)))
+    return names
+
+
 DEPENDENCY_PARSERS = {
+    "Cargo.toml": parse_cargo,
+    "go.mod": parse_go_mod,
     "package.json": parse_package_json,
     "pyproject.toml": parse_pyproject,
     "requirements.txt": parse_requirements,
 }
+# Fetched only for repositories in that language, to avoid needless requests.
+LANGUAGE_MANIFESTS = {"Cargo.toml": "Rust", "go.mod": "Go"}
+
+
+def manifests_for(language):
+    return [f for f in DEPENDENCY_PARSERS if LANGUAGE_MANIFESTS.get(f, language) == language]
 
 
 def get_deps(repo, filename):
@@ -264,28 +416,48 @@ def merge_deps(groups):
 # --- Output ----------------------------------------------------------------
 
 
-def build_digest(items):
+def build_digest(items, token):
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        activity_job = pool.submit(get_activity, [item["full_name"] for item in items], token)
         jobs = [
             (
                 item,
-                pool.submit(get_summary, item["full_name"], item.get("description")),
-                [pool.submit(get_deps, item["full_name"], f) for f in DEPENDENCY_PARSERS],
+                pool.submit(get_summary, item["full_name"]),
+                [
+                    pool.submit(get_deps, item["full_name"], filename)
+                    for filename in manifests_for(item.get("language"))
+                ],
             )
             for item in items
         ]
+        activity = activity_job.result()
         return [
-            {
-                "name": item["full_name"],
-                "url": item["html_url"],
-                "stars": item["stargazers_count"],
-                "last_push": (item.get("pushed_at") or "")[:10],
-                "license": (item.get("license") or {}).get("spdx_id"),
-                "deps": merge_deps(job.result() for job in deps),
-                "summary": summary.result(),
-            }
+            describe(
+                item,
+                activity.get(item["full_name"], (None, None)),
+                merge_deps(job.result() for job in deps),
+                summary.result(),
+            )
             for item, summary, deps in jobs
         ]
+
+
+def describe(item, activity, deps, summary):
+    last_commit, last_release = activity
+    return {
+        "name": item["full_name"],
+        "url": item["html_url"],
+        "description": " ".join((item.get("description") or "").split()),
+        "stars": item["stargazers_count"],
+        "language": item.get("language"),
+        "topics": (item.get("topics") or [])[:MAX_TOPICS],
+        "last_commit": last_commit,
+        "last_release": last_release,
+        "last_push": as_day(item.get("pushed_at")),
+        "license": (item.get("license") or {}).get("spdx_id"),
+        "deps": deps,
+        "summary": summary,
+    }
 
 
 def warn(message):
@@ -294,15 +466,22 @@ def warn(message):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Search GitHub and print a JSON digest.")
-    parser.add_argument("query", help='e.g. "topic:discord-bot language:python stars:>50"')
+    parser.add_argument(
+        "queries",
+        nargs="+",
+        metavar="query",
+        help=f'1-{MAX_QUERIES} queries, e.g. "discord bot language:python stars:>50"',
+    )
     parser.add_argument("--limit", type=int, default=10, help=f"1-{MAX_LIMIT}, default 10")
     parser.add_argument(
         "--sort", choices=("best-match", "stars", "updated"), default="best-match"
     )
     args = parser.parse_args()
-    args.query = args.query.strip()
-    if not args.query:
+    args.queries = list(dict.fromkeys(query.strip() for query in args.queries))
+    if "" in args.queries:
         parser.error("query must not be empty")
+    if len(args.queries) > MAX_QUERIES:
+        parser.error(f"at most {MAX_QUERIES} queries are allowed; quote each one")
     if not 1 <= args.limit <= MAX_LIMIT:
         parser.error(f"--limit must be between 1 and {MAX_LIMIT}")
     return args
@@ -314,20 +493,15 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
 
     args = parse_args()
-    token = get_token()
-    limit = args.limit
-    if not token and limit > ANON_LIMIT:
-        limit = ANON_LIMIT
-        warn(f"no GitHub token found, returning at most {ANON_LIMIT} results")
-
     try:
-        items = search(args.query, args.sort, limit * POOL_FACTOR, token)
+        token, items = find_candidates(args.queries, args.sort, args.limit)
     except SearchError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    digest = build_digest([item for item in items if is_healthy(item)][:limit])
-    print(json.dumps(digest, ensure_ascii=False, indent=2))
+    # One repository per line: readable, without spending tokens on indentation.
+    rows = [json.dumps(row, ensure_ascii=False) for row in build_digest(items, token)]
+    print("[\n" + ",\n".join(rows) + "\n]" if rows else "[]")
     return 0
 
 
